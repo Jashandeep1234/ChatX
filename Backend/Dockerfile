@@ -1,3 +1,4 @@
+
 FROM maven:3.9-eclipse-temurin-21 AS build
 
 WORKDIR /app
@@ -5,25 +6,33 @@ WORKDIR /app
 COPY .mvn/ .mvn/
 COPY mvnw pom.xml ./
 
-# Give Maven wrapper execution permission FIRST
+# Give Maven wrapper execution permission
 RUN chmod +x mvnw
 
-# Now execute Maven wrapper
+# Download dependencies
 RUN ./mvnw -B -q dependency:go-offline
 
+# Copy source code and build
 COPY src/ src/
 
 RUN ./mvnw -B -DskipTests package
 
 
+# ================= RUNTIME STAGE =================
+
 FROM eclipse-temurin:21-jre
 
 WORKDIR /app
 
-RUN useradd -m appuser && mkdir -p /var/chatx-uploads && chown appuser /var/chatx-uploads
+# Create application user and upload directories
+RUN useradd -m appuser \
+    && mkdir -p /app/uploads /var/chatx-uploads \
+    && chown -R appuser:appuser /app/uploads /var/chatx-uploads
 
+# Copy the built JAR
 COPY --from=build /app/target/*.jar app.jar
 
+# Run as non-root user
 USER appuser
 
 EXPOSE 8080
