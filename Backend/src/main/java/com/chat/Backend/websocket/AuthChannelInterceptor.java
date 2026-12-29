@@ -1,7 +1,7 @@
 package com.chat.Backend.websocket;
 
-import com.chat.Backend.repository.ConversationMemberRepository;
 import com.chat.Backend.security.JwtService;
+import com.chat.Backend.service.ChatCache;
 import lombok.RequiredArgsConstructor;
 import org.springframework.lang.NonNull;
 import org.springframework.messaging.Message;
@@ -26,7 +26,7 @@ import java.util.UUID;
 public class AuthChannelInterceptor implements ChannelInterceptor {
 
     private final JwtService jwtService;
-    private final ConversationMemberRepository members;
+    private final ChatCache cache;
 
     @Override
     public Message<?> preSend(@NonNull Message<?> message, @NonNull MessageChannel channel) {
@@ -51,16 +51,21 @@ public class AuthChannelInterceptor implements ChannelInterceptor {
             String dest = acc.getDestination();
             if (dest != null && dest.startsWith("/topic/conversation/")) {
                 UUID convId = lastPathId(dest);
-                if (convId == null || !members.existsByConversationIdAndUserId(convId, userId)) {
+                if (convId == null || !cache.isMember(convId, userId)) {
                     throw new MessagingException("Not a member of this conversation");
                 }
             }
         } else if (acc.getCommand() == StompCommand.SEND) {
-            // Re-attach principal so @MessageMapping handlers can read it
             UUID userId = principalOf(acc);
-            if (userId != null) {
-                acc.setUser(new UsernamePasswordAuthenticationToken(userId, null, List.of()));
+            if (userId == null) {
+                throw new MessagingException("Not authenticated");
             }
+            String dest = acc.getDestination();
+            if (dest == null || !dest.startsWith("/app/")) {
+                throw new MessagingException("Client SEND is only allowed to /app destinations");
+            }
+            // Re-attach principal so @MessageMapping handlers can read it
+            acc.setUser(new UsernamePasswordAuthenticationToken(userId, null, List.of()));
         }
         return message;
     }

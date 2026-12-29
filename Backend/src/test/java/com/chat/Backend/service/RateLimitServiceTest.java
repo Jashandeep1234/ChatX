@@ -38,4 +38,23 @@ class RateLimitServiceTest {
         }
         assertThatThrownBy(() -> limits.checkUploads(user)).isInstanceOf(RateLimitException.class);
     }
+
+    @Test
+    void editsDeletesAndReadsHaveOwnBuckets() {
+        UUID user = UUID.randomUUID();
+        for (int i = 0; i < 30; i++) {
+            limits.checkEdits(user);
+        }
+        assertThatThrownBy(() -> limits.checkEdits(user)).isInstanceOf(RateLimitException.class);
+
+        for (int i = 0; i < 20; i++) {
+            limits.checkDeletes(user);
+        }
+        assertThatThrownBy(() -> limits.checkDeletes(user)).isInstanceOf(RateLimitException.class);
+
+        for (int i = 0; i < 240; i++) {
+            limits.checkReads(user);
+        }
+        assertThatThrownBy(() -> limits.checkReads(user)).isInstanceOf(RateLimitException.class);
+    }
 }

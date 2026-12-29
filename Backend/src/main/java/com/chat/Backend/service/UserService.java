@@ -21,10 +21,15 @@ public class UserService {
 
     private final UserRepository users;
     private final UserMapper userMapper;
+    private final ChatCache cache;
 
     @Transactional(readOnly = true)
     public UserResponse me(UUID userId) {
-        return userMapper.toResponse(getUser(userId));
+        UserResponse profile = cache.userProfile(userId);
+        if (profile == null) {
+            throw new ResourceNotFoundException("User not found");
+        }
+        return profile;
     }
 
     @Transactional
@@ -50,7 +55,9 @@ public class UserService {
         if (req.avatarUrl() != null) {
             user.setAvatarUrl(req.avatarUrl().isBlank() ? null : req.avatarUrl().trim());
         }
-        return userMapper.toResponse(users.save(user));
+        User saved = users.save(user);
+        cache.evictUser(userId);
+        return userMapper.toResponse(saved);
     }
 
     @Transactional(readOnly = true)

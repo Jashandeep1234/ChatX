@@ -1,6 +1,7 @@
 "use client";
 
 import { cn } from "@/lib/utils";
+import { resolveFileUrl } from "@/lib/api/files";
 import { initialsOf } from "@/lib/utils/format";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 
@@ -43,7 +44,7 @@ export function UserAvatar({
       >
         {avatarUrl ? (
           <AvatarImage
-            src={avatarUrl}
+            src={resolveFileUrl(avatarUrl) ?? undefined}
             alt={name ?? "User"}
             className="rounded-lg object-cover"
           />

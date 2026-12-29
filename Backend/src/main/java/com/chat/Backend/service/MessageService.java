@@ -47,27 +47,37 @@ public class MessageService {
     private final ConversationService conversationsSvc;
     private final PresenceService presence;
     private final RateLimitService rateLimits;
+    private final ChatCache cache;
 
     // ---------- history: cursor pagination, 30/page, newest first ----------
 
     @Transactional(readOnly = true)
     public MessagePageResponse history(UUID callerId, UUID conversationId, String cursor, int limit) {
-        members.findByConversationIdAndUserId(conversationId, callerId)
-                .orElseThrow(() -> new ForbiddenException("Not a member of this conversation"));
+        if (!cache.isMember(conversationId, callerId)) {
+            throw new ForbiddenException("Not a member of this conversation");
+        }
         int size = Math.min(Math.max(limit <= 0 ? DEFAULT_LIMIT : limit, 1), MAX_LIMIT);
         // Fetch one extra to know hasMore
         List<Message> rows;
         if (cursor == null || cursor.isBlank()) {
             rows = messages.findByConversationIdOrderByCreatedAtDescIdDesc(conversationId, PageRequest.of(0, size + 1));
         } else {
-            Instant cursorTime = parseCursor(cursor);
-            rows = messages.findByConversationIdAndCreatedAtLessThanOrderByCreatedAtDescIdDesc(
-                    conversationId, cursorTime, PageRequest.of(0, size + 1));
+            int sep = cursor.indexOf('|');
+            if (sep > 0) {
+                Instant cursorTime = parseCursor(cursor.substring(0, sep));
+                UUID cursorId = parseCursorId(cursor.substring(sep + 1));
+                rows = messages.findPageBefore(conversationId, cursorTime, cursorId, PageRequest.of(0, size + 1));
+            } else {
+                Instant cursorTime = parseCursor(cursor);
+                rows = messages.findByConversationIdAndCreatedAtLessThanOrderByCreatedAtDescIdDesc(
+                        conversationId, cursorTime, PageRequest.of(0, size + 1));
+            }
         }
         boolean hasMore = rows.size() > size;
         List<Message> page = hasMore ? rows.subList(0, size) : rows;
-        List<MessageResponse> dtos = page.stream().map(conversationsSvc::toMessageDto).toList();
-        String nextCursor = page.isEmpty() ? null : page.get(page.size() - 1).getCreatedAt().toString();
+        List<MessageResponse> dtos = conversationsSvc.toMessageDtos(page);
+        String nextCursor = page.isEmpty() ? null
+                : page.get(page.size() - 1).getCreatedAt().toString() + "|" + page.get(page.size() - 1).getId();
         return new MessagePageResponse(dtos, nextCursor, hasMore);
     }
 
@@ -78,8 +88,9 @@ public class MessageService {
         rateLimits.checkMessages(callerId);
         Conversation conv = conversations.findById(conversationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Conversation not found"));
-        members.findByConversationIdAndUserId(conversationId, callerId)
-                .orElseThrow(() -> new ForbiddenException("Not a member of this conversation"));
+        if (!cache.isMember(conversationId, callerId)) {
+            throw new ForbiddenException("Not a member of this conversation");
+        }
         User sender = users.findById(callerId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
@@ -109,6 +120,12 @@ public class MessageService {
         if (atts.size() != attIds.size()) {
             throw new BadRequestException("One or more attachments not found");
         }
+        for (var a : atts) {
+            if (a.getMessage() != null || a.getUploadedBy() == null
+                    || !a.getUploadedBy().getId().equals(callerId)) {
+                throw new BadRequestException("One or more attachments are invalid or already used");
+            }
+        }
 
         Message m = messages.save(Message.builder()
                 .conversation(conv)
@@ -122,7 +139,9 @@ public class MessageService {
             a.setMessage(m);
             attachments.save(a);
         }
+        conv.setUpdatedAt(Instant.now());
         conversations.save(conv); // bump updated_at for list ordering
+        conversationsSvc.evictConversation(conversationId);
 
         MessageResponse dto = conversationsSvc.toMessageDto(m);
         presence.sendToConversation(conversationId, WsEvent.of(WsEventType.MESSAGE_NEW, conversationId, callerId, dto));
@@ -133,6 +152,10 @@ public class MessageService {
 
     @Transactional
     public MessageResponse edit(UUID callerId, UUID messageId, EditMessageRequest req) {
+        rateLimits.checkEdits(callerId);
+        if (req.content() == null || req.content().isBlank()) {
+            throw new BadRequestException("content is required");
+        }
         Message m = messages.findById(messageId)
                 .orElseThrow(() -> new ResourceNotFoundException("Message not found"));
         assertMember(m.getConversation().getId(), callerId);
@@ -156,6 +179,7 @@ public class MessageService {
 
     @Transactional
     public void delete(UUID callerId, UUID messageId) {
+        rateLimits.checkDeletes(callerId);
         Message m = messages.findById(messageId)
                 .orElseThrow(() -> new ResourceNotFoundException("Message not found"));
         assertMember(m.getConversation().getId(), callerId);
@@ -164,15 +188,17 @@ public class MessageService {
         }
         m.setDeleted(true);
         messages.save(m);
+        conversationsSvc.evictConversation(m.getConversation().getId());
         presence.sendToConversation(m.getConversation().getId(),
                 WsEvent.of(WsEventType.MESSAGE_DELETED, m.getConversation().getId(), callerId,
-                        Map.of("messageId", messageId)));
+                        Map.of("messageId", messageId, "conversationId", m.getConversation().getId())));
     }
 
     // ---------- read receipts + unread ----------
 
     @Transactional
     public void markRead(UUID callerId, UUID conversationId, MarkReadRequest req) {
+        rateLimits.checkReads(callerId);
         ConversationMember self = members.findByConversationIdAndUserId(conversationId, callerId)
                 .orElseThrow(() -> new ForbiddenException("Not a member of this conversation"));
         Message target = messages.findById(req.messageId())
@@ -180,21 +206,30 @@ public class MessageService {
         if (!target.getConversation().getId().equals(conversationId)) {
             throw new BadRequestException("Message is in another conversation");
         }
+        if (self.getLastReadMessageId() != null) {
+            Message lastRead = messages.findById(self.getLastReadMessageId()).orElse(null);
+            if (lastRead != null && target.getCreatedAt().isBefore(lastRead.getCreatedAt())) {
+                return; // never move the read cursor backwards
+            }
+        }
         self.setLastReadMessageId(target.getId());
         members.save(self);
 
         // Bulk update: everything from others up to this message counts as READ
         messages.markReadUpTo(conversationId, target.getCreatedAt(), callerId);
+        conversationsSvc.evictConversation(conversationId);
         presence.sendToConversation(conversationId,
                 WsEvent.of(WsEventType.MESSAGE_READ, conversationId, callerId,
-                        Map.of("readerId", callerId, "messageId", target.getId())));
+                        Map.of("readerId", callerId, "messageId", target.getId(),
+                                "conversationId", conversationId)));
     }
 
     // ---------- helpers ----------
 
     private void assertMember(UUID conversationId, UUID userId) {
-        members.findByConversationIdAndUserId(conversationId, userId)
-                .orElseThrow(() -> new ForbiddenException("Not a member of this conversation"));
+        if (!cache.isMember(conversationId, userId)) {
+            throw new ForbiddenException("Not a member of this conversation");
+        }
     }
 
     private Instant parseCursor(String cursor) {
@@ -202,6 +237,14 @@ public class MessageService {
             return Instant.parse(cursor);
         } catch (DateTimeParseException e) {
             throw new BadRequestException("Invalid cursor, expected ISO-8601 instant");
+        }
+    }
+
+    private UUID parseCursorId(String raw) {
+        try {
+            return UUID.fromString(raw);
+        } catch (IllegalArgumentException e) {
+            throw new BadRequestException("Invalid cursor, expected ISO-8601 instant|uuid");
         }
     }
 }

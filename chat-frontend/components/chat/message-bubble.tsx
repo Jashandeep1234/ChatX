@@ -13,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { resolveFileUrl } from "@/lib/api/files";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -99,7 +100,7 @@ export function FileCard({
 }) {
   return (
     <a
-      href={attachment.fileUrl}
+      href={resolveFileUrl(attachment.fileUrl) ?? attachment.fileUrl}
       download={attachment.fileName}
       target="_blank"
       rel="noreferrer"
@@ -242,13 +243,18 @@ export function MessageBubble({
             isImageMime(a.mimeType) ? (
               <button
                 key={a.id}
-                onClick={() => onPreviewImage(a.fileUrl, a.fileName)}
+                onClick={() =>
+                  onPreviewImage(
+                    resolveFileUrl(a.fileUrl) ?? a.fileUrl,
+                    a.fileName
+                  )
+                }
                 className="mb-2 block overflow-hidden rounded-md ring-1 ring-coal/10"
                 aria-label={`Open image ${a.fileName}`}
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
-                  src={a.fileUrl}
+                  src={resolveFileUrl(a.fileUrl) ?? undefined}
                   alt={a.fileName}
                   className="max-h-64 w-auto rounded-md object-cover transition-transform duration-200 hover:scale-[1.01]"
                   loading="lazy"

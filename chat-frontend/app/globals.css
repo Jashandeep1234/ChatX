@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
 @import "tailwindcss";
 @import "tw-animate-css";
 
@@ -9,11 +8,13 @@
    Personality: Unconventional, futuristic, rebellious.
    Crisp white light-mode surfaces with glowing acid-lime indicators.
    =================================================================== */
-@theme {
-  --font-sans: var(--font-body);
-  --font-mono: var(--font-mono);
-  --font-display: var(--font-display);
+@theme inline {
+  --font-sans: var(--font-body-family);
+  --font-mono: var(--font-mono-family);
+  --font-display: var(--font-display-family);
+}
 
+@theme {
   /* Brand constants */
   --color-acid: #D5F45B;
   --color-signal: #F4513B;
@@ -153,10 +154,10 @@
   --bubble-outgoing: #21191D;
   --bubble-outgoing-text: #F5EEDC;
 
-  /* Font variables */
-  --font-display: "Bricolage Grotesque", sans-serif;
-  --font-body: "Manrope", sans-serif;
-  --font-mono: "JetBrains Mono", monospace;
+  /* Font variables (families loaded via next/font in app/layout.tsx) */
+  --font-display: var(--font-display-family);
+  --font-body: var(--font-body-family);
+  --font-mono: var(--font-mono-family);
 }
 
 @layer base {

@@ -2,7 +2,11 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { GoogleLogin, type CredentialResponse } from "@react-oauth/google";
+import {
+  GoogleLogin,
+  GoogleOAuthProvider,
+  type CredentialResponse,
+} from "@react-oauth/google";
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,7 +17,6 @@ import {
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
-import { Skeleton } from "@/components/ui/skeleton";
 import { ProfileForm } from "@/components/profile/profile-form";
 import { env } from "@/lib/env";
 import { loginWithGoogle } from "@/lib/api/auth";
@@ -25,7 +28,6 @@ export default function SignInPage() {
   const router = useRouter();
   const googleId = env.googleClientId;
   const user = useAuthStore((s) => s.user);
-  const initializing = useAuthStore((s) => s.initializing);
 
   async function handleGoogle(credential?: string) {
     if (!credential) {
@@ -41,7 +43,7 @@ export default function SignInPage() {
     }
   }
 
-  return (
+  const content = (
     <main className="aurora-bg relative flex min-h-svh items-center justify-center overflow-x-clip p-4 py-8 text-[#21191D] sm:p-8">
       <div
         className="pointer-events-none absolute inset-0 grid-lines opacity-40"
@@ -148,14 +150,7 @@ export default function SignInPage() {
             </div>
           </div>
 
-          {initializing ? (
-            <div className="flex flex-1 flex-col gap-4 p-8 sm:p-10" aria-label="Loading">
-              <Skeleton className="skeleton-shimmer mx-auto size-12 rounded-xl" />
-              <Skeleton className="skeleton-shimmer h-5 w-2/3 self-center rounded-sm" />
-              <Skeleton className="skeleton-shimmer h-12 w-full rounded-xl" />
-              <Skeleton className="skeleton-shimmer h-12 w-full rounded-xl" />
-            </div>
-          ) : !user ? (
+          {!user ? (
             /* Stage 01: Google sign-in */
             <div className="flex flex-1 flex-col justify-between">
               <div className="bg-[#21191D] px-6 py-11 text-center text-white sm:px-10">
@@ -237,5 +232,11 @@ export default function SignInPage() {
         </section>
       </div>
     </main>
+  );
+
+  return googleId ? (
+    <GoogleOAuthProvider clientId={googleId}>{content}</GoogleOAuthProvider>
+  ) : (
+    content
   );
 }

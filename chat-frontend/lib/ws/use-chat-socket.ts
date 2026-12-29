@@ -116,9 +116,19 @@ export function useChatSocket(conversationIds: string[]) {
         case WsEventType.GROUP_UPDATED:
         case WsEventType.MEMBER_ADDED:
         case WsEventType.MEMBER_REMOVED: {
-          const conv = ev.payload as ConversationResponse;
-          if (conv?.id) upsertConversation(qc, conv);
-          else void qc.invalidateQueries({ queryKey: ["conversations"] });
+          const payload = ev.payload as
+            | (Partial<ConversationResponse> & { conversationId?: string })
+            | null;
+          const cid = ev.conversationId ?? payload?.conversationId ?? payload?.id;
+          if (payload?.id) {
+            upsertConversation(qc, payload as ConversationResponse);
+          } else {
+            void qc.invalidateQueries({ queryKey: ["conversations"] });
+          }
+          if (cid) {
+            void qc.invalidateQueries({ queryKey: ["conversation", cid] });
+            void qc.invalidateQueries({ queryKey: ["messages", cid] });
+          }
           break;
         }
         default:

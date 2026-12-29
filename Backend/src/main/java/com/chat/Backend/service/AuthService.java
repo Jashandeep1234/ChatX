@@ -9,8 +9,13 @@ import com.chat.Backend.repository.RefreshTokenRepository;
 import com.chat.Backend.repository.UserRepository;
 import com.chat.Backend.security.JwtService;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.http.ResponseCookie;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -20,19 +25,27 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.List;
 import java.util.UUID;
+import java.util.function.Function;
 
 @Service
 @RequiredArgsConstructor
 public class AuthService {
 
     public static final String REFRESH_COOKIE = "refresh_token";
+    private static final Logger log = LoggerFactory.getLogger(AuthService.class);
+    private static final Duration ROTATION_GRACE = Duration.ofSeconds(10);
+    private static final Duration REVOKED_RETENTION = Duration.ofDays(1);
+    private static final int CLEANUP_BATCH_SIZE = 500;
+    private static final int MAX_CLEANUP_BATCHES = 100;
 
     private final GoogleTokenVerifier googleVerifier;
     private final UserRepository users;
     private final RefreshTokenRepository refreshTokens;
     private final JwtService jwtService;
     private final UserMapper userMapper;
+    private final ChatCache cache;
 
     @Value("${jwt.refresh-expiry-ms:604800000}")
     private long refreshExpiryMs;
@@ -94,6 +107,7 @@ public class AuthService {
             }
         }
         user = users.save(user);
+        cache.evictUser(user.getId());
         TokenPair pair = issueTokens(user);
         return new AuthWithRaw(new AuthResponse(pair.accessToken(), userMapper.toResponse(user)), pair.refreshTokenRaw());
     }
@@ -106,13 +120,28 @@ public class AuthService {
         if (rawToken == null || rawToken.isBlank()) {
             throw new BadRequestException("Missing refresh token");
         }
-        RefreshToken rt = refreshTokens.findByTokenHash(sha256(rawToken))
+        Instant now = Instant.now();
+        RefreshToken rt = refreshTokens.findByTokenHashForUpdate(sha256(rawToken))
                 .orElseThrow(() -> new BadRequestException("Invalid refresh token"));
-        if (rt.isRevoked() || rt.getExpiresAt().isBefore(Instant.now())) {
+        if (rt.getExpiresAt().isBefore(now)) {
             throw new BadRequestException("Refresh token expired or revoked");
+        }
+        if (rt.isRevoked()) {
+            Instant revokedAt = rt.getRevokedAt();
+            // Short grace window for concurrent tabs racing to refresh the same token.
+            // Logout leaves revokedAt null, so logged-out tokens are never accepted here.
+            if (revokedAt == null || revokedAt.plus(ROTATION_GRACE).isBefore(now)) {
+                throw new BadRequestException("Refresh token expired or revoked");
+            }
+            User user = rt.getUser();
+            TokenPair pair = issueTokens(user);
+            return new AuthWithRaw(
+                    new AuthResponse(pair.accessToken(), userMapper.toResponse(user)),
+                    pair.refreshTokenRaw());
         }
         // Rotate: revoke old, issue new
         rt.setRevoked(true);
+        rt.setRevokedAt(now);
         refreshTokens.save(rt);
         User user = rt.getUser();
         TokenPair pair = issueTokens(user);
@@ -128,8 +157,37 @@ public class AuthService {
         }
         refreshTokens.findByTokenHash(sha256(rawToken)).ifPresent(rt -> {
             rt.setRevoked(true);
+            rt.setRevokedAt(null);
             refreshTokens.save(rt);
         });
+    }
+
+    @Scheduled(fixedDelayString = "${app.cleanup.interval-ms:3600000}",
+            initialDelayString = "${app.cleanup.initial-delay-ms:60000}")
+    @Transactional
+    public void cleanupRefreshTokens() {
+        Instant now = Instant.now();
+        int expired = purgeBatches(page -> refreshTokens.findExpiredIds(now, page));
+        int revoked = purgeBatches(page -> refreshTokens.findRevokedIds(now.minus(REVOKED_RETENTION), page));
+        if (expired + revoked > 0) {
+            log.info("Deleted {} expired and {} revoked refresh token(s)", expired, revoked);
+        }
+    }
+
+    private int purgeBatches(Function<Pageable, List<UUID>> finder) {
+        int deleted = 0;
+        for (int i = 0; i < MAX_CLEANUP_BATCHES; i++) {
+            List<UUID> ids = finder.apply(PageRequest.of(0, CLEANUP_BATCH_SIZE));
+            if (ids.isEmpty()) {
+                break;
+            }
+            int removed = refreshTokens.deleteByIdIn(ids);
+            deleted += removed;
+            if (removed == 0 || ids.size() < CLEANUP_BATCH_SIZE) {
+                break;
+            }
+        }
+        return deleted;
     }
 
     public ResponseCookie refreshCookie(String rawToken, boolean clear) {

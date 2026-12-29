@@ -2,8 +2,16 @@
 
 import axios from "axios";
 import { getApiClient } from "@/lib/api/client";
+import { env } from "@/lib/env";
 import { useAuthStore } from "@/lib/store/auth-store";
 import type { FileUploadResponse } from "@/types";
+
+/** Turns server-relative media paths (e.g. /api/files/local/x.png) into absolute API URLs. */
+export function resolveFileUrl(url?: string | null): string | null {
+  if (!url) return null;
+  if (url.startsWith("/")) return `${env.apiUrl}${url}`;
+  return url;
+}
 
 export interface UploadProgress {
   loaded: number;

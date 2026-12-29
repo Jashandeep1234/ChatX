@@ -2,11 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { GoogleOAuthProvider } from "@react-oauth/google";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { env } from "@/lib/env";
 import { refreshSessionOnce } from "@/lib/api/client";
 import { fetchMe } from "@/lib/api/users";
 import { useAuthStore } from "@/lib/store/auth-store";
@@ -66,23 +64,15 @@ function SessionRestorer({ children }: { children: React.ReactNode }) {
 
 export function Providers({ children }: { children: React.ReactNode }) {
   const [client] = useState(getQueryClient);
-  const googleId = env.googleClientId;
-  const inner = (
-    <SessionRestorer>
-      <TooltipProvider>
-        {children}
-        <Toaster richColors position="top-center" />
-      </TooltipProvider>
-    </SessionRestorer>
-  );
   return (
     <ThemeProvider>
       <QueryClientProvider client={client}>
-        {googleId ? (
-          <GoogleOAuthProvider clientId={googleId}>{inner}</GoogleOAuthProvider>
-        ) : (
-          inner
-        )}
+        <SessionRestorer>
+          <TooltipProvider>
+            {children}
+            <Toaster richColors position="top-center" />
+          </TooltipProvider>
+        </SessionRestorer>
       </QueryClientProvider>
     </ThemeProvider>
   );

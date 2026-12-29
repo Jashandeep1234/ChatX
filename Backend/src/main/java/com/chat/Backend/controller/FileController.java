@@ -6,6 +6,8 @@ import com.chat.Backend.service.FileService;
 import com.chat.Backend.service.storage.StorageService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaTypeFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -31,6 +33,11 @@ public class FileController {
                 .orElse("application/octet-stream");
         return ResponseEntity.ok()
                 .header("Content-Type", contentType)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Content-Disposition", (contentType.startsWith("image/")
+                        ? ContentDisposition.inline()
+                        : ContentDisposition.attachment())
+                        .filename(name).build().toString())
                 .header("Cache-Control", "public, max-age=86400")
                 .body(r);
     }

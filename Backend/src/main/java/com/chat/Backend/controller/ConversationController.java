@@ -10,6 +10,7 @@ import com.chat.Backend.security.SecurityUtils;
 import com.chat.Backend.service.ConversationService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -30,7 +31,13 @@ public class ConversationController {
 
     @PostMapping("/direct")
     public ResponseEntity<ConversationResponse> direct(@Valid @RequestBody CreateDirectRequest req) {
-        return ResponseEntity.ok(conversations.createDirect(SecurityUtils.currentUserId(), req));
+        UUID callerId = SecurityUtils.currentUserId();
+        try {
+            return ResponseEntity.ok(conversations.createDirect(callerId, req));
+        } catch (DataIntegrityViolationException e) {
+            // Concurrent create hit the direct_key unique constraint; the row now exists.
+            return ResponseEntity.ok(conversations.createDirect(callerId, req));
+        }
     }
 
     @PostMapping("/group")

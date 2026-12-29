@@ -32,7 +32,7 @@ async function doRefresh(): Promise<string | null> {
       const res = await axios.post(
         `${env.apiUrl}/api/auth/refresh`,
         {},
-        { withCredentials: true }
+        { withCredentials: true, timeout: 8000 }
       );
       const token = res.data?.accessToken as string | undefined;
       const user = res.data?.user;

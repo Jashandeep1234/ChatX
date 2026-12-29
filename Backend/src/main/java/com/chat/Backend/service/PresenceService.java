@@ -2,21 +2,26 @@ package com.chat.Backend.service;
 
 import com.chat.Backend.entity.User;
 import com.chat.Backend.repository.UserRepository;
+import com.chat.Backend.websocket.WsBroadcastEvent;
 import com.chat.Backend.websocket.WsEvent;
 import com.chat.Backend.websocket.WsEventType;
 import com.chat.Backend.websocket.WsSessionRegistry;
 import lombok.RequiredArgsConstructor;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /**
  * Owns online/offline state. First connect marks online, last disconnect
- * stamps last_seen_at and marks offline; both broadcast on /topic/presence.
+ * stamps last_seen_at and marks offline; broadcasts are dispatched after commit
+ * through an async listener so sockets never hold DB transactions.
  */
 @Service
 @RequiredArgsConstructor
@@ -24,7 +29,17 @@ public class PresenceService {
 
     private final WsSessionRegistry sessions;
     private final UserRepository users;
-    private final SimpMessagingTemplate broker;
+    private final ChatCache cache;
+    private final ApplicationEventPublisher events;
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void resetPresenceOnStartup() {
+        int cleared = users.clearOnlineFlags();
+        if (cleared > 0) {
+            org.slf4j.LoggerFactory.getLogger(PresenceService.class)
+                    .info("Cleared stale online flags for {} user(s)", cleared);
+        }
+    }
 
     @Transactional
     public void connected(String sessionId, UUID userId) {
@@ -35,7 +50,8 @@ public class PresenceService {
         users.findById(userId).ifPresent(u -> {
             u.setOnline(true);
             users.save(u);
-            broker.convertAndSend("/topic/presence",
+            cache.evictUser(userId);
+            sendPresenceToPeers(userId,
                     WsEvent.of(WsEventType.USER_ONLINE, null, userId, Map.of("userId", userId)));
         });
     }
@@ -50,24 +66,32 @@ public class PresenceService {
             u.setOnline(false);
             u.setLastSeenAt(Instant.now());
             users.save(u);
-            broker.convertAndSend("/topic/presence",
+            cache.evictUser(d.userId());
+            sendPresenceToPeers(d.userId(),
                     WsEvent.of(WsEventType.USER_OFFLINE, null, d.userId(),
                             Map.of("userId", d.userId(), "lastSeenAt", u.getLastSeenAt().toString())));
         });
     }
 
+    private void sendPresenceToPeers(UUID userId, WsEvent event) {
+        List<UUID> peers = cache.peerUserIds(userId);
+        for (UUID peerId : peers) {
+            sendToUser(peerId, event);
+        }
+    }
+
     public void broadcastTyping(UUID conversationId, UUID userId, boolean typing) {
-        broker.convertAndSend("/topic/conversation/" + conversationId,
+        sendToConversation(conversationId,
                 WsEvent.of(WsEventType.TYPING, conversationId, userId,
                         Map.of("userId", userId, "typing", typing)));
     }
 
     public void sendToConversation(UUID conversationId, WsEvent event) {
-        broker.convertAndSend("/topic/conversation/" + conversationId, event);
+        events.publishEvent(WsBroadcastEvent.toConversation(conversationId, event));
     }
 
     public void sendToUser(UUID userId, WsEvent event) {
-        broker.convertAndSendToUser(userId.toString(), "/queue/messages", event);
+        events.publishEvent(WsBroadcastEvent.toUser(userId, event));
     }
 
     // Helper for read-receipt broadcasts that need the user entity inline

@@ -4,14 +4,20 @@ import com.chat.Backend.dto.response.FileUploadResponse;
 import com.chat.Backend.entity.MessageAttachment;
 import com.chat.Backend.exception.BadRequestException;
 import com.chat.Backend.repository.MessageAttachmentRepository;
+import com.chat.Backend.repository.UserRepository;
 import com.chat.Backend.service.storage.StorageService;
 import com.chat.Backend.service.storage.StoredFile;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -26,6 +32,8 @@ import java.util.UUID;
 public class FileService {
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(FileService.class);
+    private static final int CLEANUP_BATCH_SIZE = 500;
+    private static final int MAX_CLEANUP_BATCHES = 100;
 
     // extension -> expected MIME
     private static final Map<String, String> ALLOWED = Map.of(
@@ -41,6 +49,7 @@ public class FileService {
     private final StorageService storage;
     private final MessageAttachmentRepository attachments;
     private final RateLimitService rateLimits;
+    private final UserRepository users;
 
     @Value("${app.upload.max-bytes:26214400}")
     private long maxBytes;
@@ -72,13 +81,37 @@ public class FileService {
                     .fileName(original)
                     .mimeType(expected)
                     .fileSize(file.getSize())
+                    .uploadedBy(users.getReferenceById(callerId))
                     .build());
             return new FileUploadResponse(att.getId(), stored.url(), original, expected, file.getSize());
         } catch (BadRequestException e) {
             throw e;
         } catch (Exception e) {
             log.error("File upload failed for user {}: {}", callerId, e.getMessage(), e);
-            throw new BadRequestException("File upload failed: " + e.getMessage());
+            throw new BadRequestException("File upload failed");
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${app.cleanup.interval-ms:3600000}",
+            initialDelayString = "${app.cleanup.initial-delay-ms:120000}")
+    @Transactional
+    public void cleanupOrphanAttachments() {
+        // Metadata rows only: stored files are intentionally left untouched.
+        Instant cutoff = Instant.now().minus(Duration.ofHours(24));
+        int deleted = 0;
+        for (int i = 0; i < MAX_CLEANUP_BATCHES; i++) {
+            List<UUID> ids = attachments.findOrphanIds(cutoff, PageRequest.of(0, CLEANUP_BATCH_SIZE));
+            if (ids.isEmpty()) {
+                break;
+            }
+            int removed = attachments.deleteByIdIn(ids);
+            deleted += removed;
+            if (removed == 0 || ids.size() < CLEANUP_BATCH_SIZE) {
+                break;
+            }
+        }
+        if (deleted > 0) {
+            log.info("Deleted {} orphaned attachment metadata row(s)", deleted);
         }
     }
 

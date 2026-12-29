@@ -24,6 +24,10 @@ public class MessageAttachment {
     @JoinColumn(name = "message_id")
     private Message message;
 
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "uploaded_by")
+    private User uploadedBy;
+
     @Column(name = "file_url", nullable = false, length = 2048)
     private String fileUrl;
 

@@ -20,8 +20,11 @@ import com.chat.Backend.repository.ConversationRepository;
 import com.chat.Backend.repository.MessageAttachmentRepository;
 import com.chat.Backend.repository.MessageRepository;
 import com.chat.Backend.repository.UserRepository;
+import com.chat.Backend.websocket.WsEvent;
+import com.chat.Backend.websocket.WsEventType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
@@ -30,6 +33,7 @@ import org.springframework.data.domain.Pageable;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -54,6 +58,8 @@ class MessageServiceTest {
     ConversationService conversationsSvc;
     @Mock
     PresenceService presence;
+    @Mock
+    ChatCache cache;
     @Spy
     RateLimitService rateLimits = new RateLimitService();
 
@@ -88,29 +94,25 @@ class MessageServiceTest {
     void historyIsNewestFirstWithCursor() {
         User me = user("me");
         Conversation c = conv();
-        ConversationMember self = ConversationMember.builder()
-                .conversation(c).user(me).role(MemberRole.MEMBER).build();
         Message newer = msg(c, me, "new", Instant.parse("2026-01-02T00:00:00Z"));
         Message older = msg(c, me, "old", Instant.parse("2026-01-01T00:00:00Z"));
 
-        when(members.findByConversationIdAndUserId(c.getId(), me.getId()))
-                .thenReturn(Optional.of(self));
+        when(cache.isMember(c.getId(), me.getId())).thenReturn(true);
         when(messages.findByConversationIdOrderByCreatedAtDescIdDesc(eq(c.getId()), any(Pageable.class)))
                 .thenReturn(List.of(newer, older));
-        when(conversationsSvc.toMessageDto(newer)).thenReturn(dto(newer));
-        when(conversationsSvc.toMessageDto(older)).thenReturn(dto(older));
+        when(conversationsSvc.toMessageDtos(any())).thenReturn(List.of(dto(newer), dto(older)));
 
         MessagePageResponse page = service.history(me.getId(), c.getId(), null, 30);
         assertThat(page.messages()).extracting(MessageResponse::content).containsExactly("new", "old");
         assertThat(page.hasMore()).isFalse();
-        assertThat(page.nextCursor()).isEqualTo("2026-01-01T00:00:00Z");
+        assertThat(page.nextCursor()).isEqualTo("2026-01-01T00:00:00Z|" + older.getId());
     }
 
     @Test
     void historyRejectsNonMember() {
         UUID conv = UUID.randomUUID();
         UUID me = UUID.randomUUID();
-        when(members.findByConversationIdAndUserId(conv, me)).thenReturn(Optional.empty());
+        when(cache.isMember(conv, me)).thenReturn(false);
         assertThatThrownBy(() -> service.history(me, conv, null, 30))
                 .isInstanceOf(ForbiddenException.class);
     }
@@ -120,9 +122,7 @@ class MessageServiceTest {
         User me = user("me");
         Conversation c = conv();
         when(conversations.findById(c.getId())).thenReturn(Optional.of(c));
-        when(members.findByConversationIdAndUserId(c.getId(), me.getId()))
-                .thenReturn(Optional.of(ConversationMember.builder()
-                        .conversation(c).user(me).role(MemberRole.MEMBER).build()));
+        when(cache.isMember(c.getId(), me.getId())).thenReturn(true);
         when(users.findById(me.getId())).thenReturn(Optional.of(me));
 
         assertThatThrownBy(() -> service.send(me.getId(), c.getId(),
@@ -135,9 +135,7 @@ class MessageServiceTest {
         User me = user("me");
         Conversation c = conv();
         when(conversations.findById(c.getId())).thenReturn(Optional.of(c));
-        when(members.findByConversationIdAndUserId(c.getId(), me.getId()))
-                .thenReturn(Optional.of(ConversationMember.builder()
-                        .conversation(c).user(me).role(MemberRole.MEMBER).build()));
+        when(cache.isMember(c.getId(), me.getId())).thenReturn(true);
         when(users.findById(me.getId())).thenReturn(Optional.of(me));
 
         assertThatThrownBy(() -> service.send(me.getId(), c.getId(),
@@ -152,9 +150,7 @@ class MessageServiceTest {
         Conversation c = conv();
         Message m = msg(c, other, "hi", Instant.now());
         when(messages.findById(m.getId())).thenReturn(Optional.of(m));
-        when(members.findByConversationIdAndUserId(c.getId(), me.getId()))
-                .thenReturn(Optional.of(ConversationMember.builder()
-                        .conversation(c).user(me).role(MemberRole.MEMBER).build()));
+        when(cache.isMember(c.getId(), me.getId())).thenReturn(true);
 
         assertThatThrownBy(() -> service.edit(me.getId(), m.getId(), new EditMessageRequest("hacked")))
                 .isInstanceOf(ForbiddenException.class);
@@ -177,6 +173,59 @@ class MessageServiceTest {
         assertThat(self.getLastReadMessageId()).isEqualTo(target.getId());
         verify(messages).markReadUpTo(eq(c.getId()), eq(target.getCreatedAt()), eq(me.getId()));
         verify(members).save(self);
-        verify(presence).sendToConversation(eq(c.getId()), any());
+        verify(conversationsSvc).evictConversation(c.getId());
+        ArgumentCaptor<WsEvent> event = ArgumentCaptor.forClass(WsEvent.class);
+        verify(presence).sendToConversation(eq(c.getId()), event.capture());
+        assertThat(event.getValue().type()).isEqualTo(WsEventType.MESSAGE_READ);
+        assertThat(event.getValue().payload()).isInstanceOf(Map.class);
+        Map<?, ?> payload = (Map<?, ?>) event.getValue().payload();
+        assertThat(payload.get("conversationId")).isEqualTo(c.getId());
+        assertThat(payload.get("messageId")).isEqualTo(target.getId());
+    }
+
+    @Test
+    void deleteBroadcastsConversationIdInPayload() {
+        User me = user("me");
+        Conversation c = conv();
+        Message m = msg(c, me, "bye", Instant.now());
+        when(messages.findById(m.getId())).thenReturn(Optional.of(m));
+        when(cache.isMember(c.getId(), me.getId())).thenReturn(true);
+
+        service.delete(me.getId(), m.getId());
+
+        assertThat(m.isDeleted()).isTrue();
+        verify(conversationsSvc).evictConversation(c.getId());
+        ArgumentCaptor<WsEvent> event = ArgumentCaptor.forClass(WsEvent.class);
+        verify(presence).sendToConversation(eq(c.getId()), event.capture());
+        assertThat(event.getValue().type()).isEqualTo(WsEventType.MESSAGE_DELETED);
+        Map<?, ?> payload = (Map<?, ?>) event.getValue().payload();
+        assertThat(payload.get("conversationId")).isEqualTo(c.getId());
+        assertThat(payload.get("messageId")).isEqualTo(m.getId());
+    }
+
+    @Test
+    void sendSavesMessageEvictsCacheAndBroadcasts() {
+        User me = user("me");
+        Conversation c = conv();
+        when(conversations.findById(c.getId())).thenReturn(Optional.of(c));
+        when(cache.isMember(c.getId(), me.getId())).thenReturn(true);
+        when(users.findById(me.getId())).thenReturn(Optional.of(me));
+        when(messages.save(any(Message.class))).thenAnswer(inv -> {
+            Message m = inv.getArgument(0);
+            m.setId(UUID.randomUUID());
+            m.setCreatedAt(Instant.now());
+            return m;
+        });
+        MessageResponse sent = new MessageResponse(UUID.randomUUID(), c.getId(), me.getId(), me.getName(),
+                "hello", MessageType.TEXT, MessageStatus.DELIVERED, null, List.of(), false, null, Instant.now());
+        when(conversationsSvc.toMessageDto(any(Message.class))).thenReturn(sent);
+
+        MessageResponse result = service.send(me.getId(), c.getId(),
+                new SendMessageRequest("hello", MessageType.TEXT, null, null));
+
+        assertThat(result.content()).isEqualTo("hello");
+        verify(conversations).save(c);
+        verify(conversationsSvc).evictConversation(c.getId());
+        verify(presence).sendToConversation(eq(c.getId()), any(WsEvent.class));
     }
 }
